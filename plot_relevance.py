@@ -180,10 +180,8 @@ hormones_M = [
     "filtered_ert",
 ]
 
-dhea_rel = "/Users/katherine.b/Dropbox/Projects/kangaroo/meta-matching/train_output/feature_importance_ig/run0_target0_relevance.npy"
+m_dhea_rel = "/Users/katherine.b/Dropbox/Projects/kangaroo/meta-matching/train_output/feature_importance_ig/run0_target0_relevance.npy"
 ert_rele = "/Users/katherine.b/Dropbox/Projects/kangaroo/meta-matching/train_output/feature_importance_ig/run0_target1_relevance.npy"
-
-
 
 PROJ_DIR = "/Volumes/projects_herting/LABDOCS/Personnel/Katie/deltaABCD_SAaxis/"
 DATA_DIR = "data/"

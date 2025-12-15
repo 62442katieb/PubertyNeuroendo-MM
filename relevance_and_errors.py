@@ -55,13 +55,13 @@ OUTP_DIR = "output/"
 
 with open("./variable_names.json") as f_in:
     varnames = json.load(f_in)
-
+m_data = pd.read_pickle('/Volumes/projects_herting/LABDOCS/Personnel/Katie/kangaroo_aim1/data/dset_clean-M.pkl')
 m_test_indices = np.load('./train_output/logs/male/dnn_original_test_idx.npy')
 m_val_indices = np.load('./train_output/logs/male/dnn_original_val_idx.npy')
 m_participant_mapping = np.load('./train_output/logs/male/dnn_participant_mapping.npy', allow_pickle=True).item()
 
-test_predictions = np.load('./train_output/logs/male/dnn_tes_res_record.npy')  # Shape: (runs, epochs, n_test, n_hormones)
-val_predictions = np.load('./train_output/logs/male/dnn_val_res_record.npy') 
+m_test_predictions = np.load('./train_output/logs/male/dnn_tes_res_record.npy')  # Shape: (runs, epochs, n_test, n_hormones)
+m_val_predictions = np.load('./train_output/logs/male/dnn_val_res_record.npy') 
 
 m_dhea_relevance = np.load('./train_output/feature_importance_ig/male/run0_target0_relevance.npy')  # Shape: (runs, epochs, n_test, n_hormones)
 m_ert_relevance = np.load('./train_output/feature_importance_ig/male/run0_target1_relevance.npy') 
@@ -76,6 +76,50 @@ male_relevance['filtered_ert'] = m_ert_relevance
 male_relevance.to_csv(
     join(PROJ_DIR, OUTP_DIR, 'male_relevance.csv')
 )
+
+m_train = m_data.drop(
+    m_data.iloc[m_test_indices].index
+    ).drop(
+        m_data.iloc[m_val_indices].index
+    )
+m_val = m_data.iloc[m_val_indices]
+m_test = m_data.iloc[m_test_indices]
+for hormone in varnames['hormones_M']:
+    normed = mics_z_norm(m_train[hormone], m_val[hormone], m_test[hormone])
+    m_train[f'{hormone}_norm'] = normed[0]
+    m_val[f'{hormone}_norm'] = normed[1]
+    m_test[f'{hormone}_norm'] = normed[2]
+
+# calculate mean prediction
+for i in range(len(m_test.index)):
+    ppt = m_test.index[i]
+    for j in range(len(varnames['hormones_M'])):
+        hormone = varnames['hormones_M'][j]
+        errors = []
+        for k in range(32):
+            errors.append(m_test_predictions[0,k,i,j] - m_test.iloc[i][f'{hormone}_norm'])
+        sdev_pred = np.std(errors)
+        mean_pred = np.mean(errors)
+        m_test.at[ppt,f'{hormone}_mean'] = mean_pred
+        m_test.at[ppt,f'{hormone}_sdev'] = sdev_pred
+m_test.to_pickle("/Users/katherine.b/Dropbox/Projects/kangaroo/meta-matching/manuscript/m_test_dat.pkl")
+m_test.to_pickle(join(PROJ_DIR, OUTP_DIR, "m_test_dat.pkl"))
+
+# calculate mean prediction
+for i in range(len(m_val.index)):
+    ppt = m_val.index[i]
+    for j in range(len(varnames['hormones_M'])):
+        hormone = varnames['hormones_M'][j]
+        errors = []
+        for k in range(32):
+            errors.append(m_val_predictions[0,k,i,j] - m_val.iloc[i][f'{hormone}_norm'])
+        sdev_pred = np.std(errors)
+        mean_pred = np.mean(errors)
+        m_val.at[ppt,f'{hormone}_mean'] = mean_pred
+        m_val.at[ppt,f'{hormone}_sdev'] = sdev_pred
+m_val.to_pickle("/Users/katherine.b/Dropbox/Projects/kangaroo/meta-matching/manuscript/m_val_dat.pkl")
+m_val.to_pickle(join(PROJ_DIR, OUTP_DIR, "m_val_dat.pkl"))
+
 
 f_data = pd.read_pickle('/Volumes/projects_herting/LABDOCS/Personnel/Katie/kangaroo_aim1/data/dset_clean-F.pkl')
 f_test_indices = np.load('./train_output/logs/female/dnn_original_test_idx.npy')
@@ -127,3 +171,19 @@ for i in range(len(f_test.index)):
         f_test.at[ppt,f'{hormone}_mean'] = mean_pred
         f_test.at[ppt,f'{hormone}_sdev'] = sdev_pred
 f_test.to_pickle("/Users/katherine.b/Dropbox/Projects/kangaroo/meta-matching/manuscript/f_test_dat.pkl")
+f_test.to_pickle(join(PROJ_DIR, OUTP_DIR, "f_test_dat.pkl"))
+
+# calculate mean prediction
+for i in range(len(f_val.index)):
+    ppt = f_val.index[i]
+    for j in range(len(varnames['hormones_F'])):
+        hormone = varnames['hormones_F'][j]
+        errors = []
+        for k in range(32):
+            errors.append(f_val_predictions[0,k,i,j] - f_val.iloc[i][f'{hormone}_norm'])
+        sdev_pred = np.std(errors)
+        mean_pred = np.mean(errors)
+        f_val.at[ppt,f'{hormone}_mean'] = mean_pred
+        f_val.at[ppt,f'{hormone}_sdev'] = sdev_pred
+f_val.to_pickle("/Users/katherine.b/Dropbox/Projects/kangaroo/meta-matching/manuscript/f_val_dat.pkl")
+f_val.to_pickle(join(PROJ_DIR, OUTP_DIR, "f_val_dat.pkl"))
