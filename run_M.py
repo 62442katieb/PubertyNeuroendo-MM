@@ -1,73 +1,57 @@
-'''
-Run separate models for male and female participants, so I’ve attached two pickle files with the synthetic data, 
-along with lists of the input features and the hormones we’re trying to predict from them. 
-Note that the output hormone lists are different for male and female models.
+"""
+Nested, family-grouped cross-validation for the hormone prediction models.
+Female and male participants are modeled separately.
 
-Author: Jinyao Tian
-Date: 2025-04-28
-'''
-
+Original author: Jinyao Tian (2025-04-28)
+Revised: Katherine Bottenhorn (2026-12-4), coauthor: Claude Sonnet 5.5
+"""
+from pathlib import Path
+import numpy as np
+import pandas as pd
 import model
-import pickle
+
+DATA = {  # EDIT: paths to the tables at your new institution
+    "F": "/home/kbottenh/dnn_hormones/data/dset_clean-F.pkl",
+    "M": "/home/kbottenh/dnn_hormones/data/dset_clean-M.pkl",
+}
+
+
+def read_list(content, name):
+    for block in content.split("\n\n"):
+        if f"{name} = [" in block:
+            items = block.split("[")[1].split("]")[0]
+            return [x.strip(" \",'") for x in items.split("\n") if x.strip(" \",'")]
+    raise ValueError(f"{name} not found in variable_names.txt")
 
 
 def main():
-    # Load the male pickle file
-    with open('synthetic_dset-M.pkl', 'rb') as f:
-        m_data = pickle.load(f)
+    content = Path("variable_names.txt").read_text()
+    features = pd.read_csv("/home/kbottenh/dnn_hormones/data/feature_crosswalk.csv")["new"].tolist()
+    assert len(features) == 155, f"expected 155 features, got {len(features)}"
 
-    # Read variable names from txt file
-    with open('variable_names.txt', 'r') as file:
-        content = file.read()
+    # check both datasets BEFORE any long training starts
+    jobs = []
+    for sex, path in DATA.items():
+        dset = pd.read_pickle(path)
+        hormones = read_list(content, f"hormones-{sex}")
+        inputs = features + [AGE]            # 155 brain + age
 
-    # Split content into list definitions
-    list_definitions = content.split('\n\n')  # Assuming lists are separated by blank lines
+        dset = dset.dropna(subset=inputs + ["family_id"]).reset_index(drop=True)
+        dset[inputs] = dset[inputs].astype(float)
+        assert dset.groupby("participant_id")["family_id"].nunique().max() == 1
 
-    # Initialize empty lists
-    input_features = []
-    hormones_F = []
-    hormones_M = []
+        y = dset[hormones].astype(float)
+        assert not (y <= 0).any().any(), "log needs positive values"
+        dset[hormones] = np.log(y)           # row-wise, so no leakage
+        print(sex, "rows:", len(dset), "kids:", dset["participant_id"].nunique())
+        jobs.append((sex, dset, hormones, inputs))
 
-    # Parse each list
-    for definition in list_definitions:
-        if 'input_features = [' in definition:
-            # Extract items between brackets
-            items = definition.split('[')[1].split(']')[0].strip()
-            input_features = [item.strip(' ",') for item in items.split('\n') if item.strip(' ",')]
-        elif 'hormones-F = [' in definition:
-            items = definition.split('[')[1].split(']')[0].strip()
-            hormones_F = [item.strip(' ",') for item in items.split('\n') if item.strip(' ",')]
-        elif 'hormones-M = [' in definition:
-            items = definition.split('[')[1].split(']')[0].strip()
-            hormones_M = [item.strip(' ",') for item in items.split('\n') if item.strip(' ",')]
-
-    # Now you can use these lists
-    print(f"Number of input features: {len(input_features)}")
-    print(f"Number of female hormones: {len(hormones_F)}")
-    print(f"Number of male hormones: {len(hormones_M)}")
-
-    '''
-    Focus on the male model first.
-    The model will be trained to predict the following hormones:
-        1. "filtered_dhea",
-        2. "filtered_ert",
-    '''
-
-    # Run
-    model.train(dset = m_data, 
-                features = input_features, 
-                phenotypes = hormones_M,
-            runs=1, epochs=2, seed=4,
-            n_nodes=[64, 32, 16],
-            out_dir='./train_output',
-            across_dataset=False,  # pass these in if you need them
-            exp_dataset=False)
+    for sex, dset, hormones, inputs in jobs:
+        out = Path(f"./cv_output_mw_log_{sex}")
+        out.mkdir(exist_ok=True)
+        dset.to_pickle(out / "dset_used.pkl")
+        oof = model.run_cv(dset, inputs, hormones, out_dir=str(out), seed=42)
+        np.save(out / "oof_errors.npy", oof - dset[hormones].to_numpy(float))
 
 if __name__ == "__main__":
-    # Needed on macOS / Windows when num_workers > 0
     main()
-
-# path = './train_output/feature_importance_ig/run0_feature_relevance.npy'
-# rel = np.load(path)
-# print(rel.shape)      # e.g. (158,)
-# print(rel[:10])       # first ten relevance values

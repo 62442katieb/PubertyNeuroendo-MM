@@ -6,16 +6,19 @@ Written by Katherine L. Bottenhorn,
 Based on code from Tong He & CBIG: 
 https://github.com/ThomasYeoLab/CBIG/blob/master/stable_projects/predict_phenotypes/He2022_MM/
 """
-import lrp_captum
+#import lrp_captum
 import torch
 import torch.utils.data
 import torch.nn as nn
 import torch.nn.init as init
+from sklearn.preprocessing import StandardScaler
 from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GroupKFold, GroupShuffleSplit
 import numpy as np
 import os 
 import random
 import time
+from itertools import product
 import pandas as pd
 import torch.optim as optim
 from torch.utils.data import DataLoader
@@ -50,6 +53,28 @@ class abcd_dataset(torch.utils.data.Dataset):
     def __len__(self):
         return self.x.size(0)
 
+def grouped_train_val_test_split(groups, n_folds=5, val_size=0.2, seed=4):
+    """
+    Yield (fold, train_idx, val_idx, test_idx) for grouped cross-validation.
+
+    Each row is in the test set exactly once, and no group (e.g., family)
+    appears in more than one of train, validation, and test within a fold.
+    val_size is the fraction of non-test groups used for validation.
+    """
+    groups = np.asarray(groups)
+    outer = GroupKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+
+    for fold, (dev, test) in enumerate(outer.split(groups, groups=groups)):
+        inner = GroupShuffleSplit(n_splits=1, test_size=val_size, random_state=seed)
+        tr_i, val_i = next(inner.split(dev, groups=groups[dev]))
+        train, val = dev[tr_i], dev[val_i]
+
+        # leakage check
+        g_tr, g_val, g_te = (set(groups[i]) for i in (train, val, test))
+        assert not (g_tr & g_val or g_tr & g_te or g_val & g_te), "group leakage"
+
+        yield fold, train, val, test
+
 
 def torch_nanmean(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     """
@@ -64,16 +89,12 @@ def torch_nanmean(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     return total / count
 
 
-def msenanloss(input: torch.Tensor, target: torch.Tensor,  mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """
-    Mean Squared Error loss ignoring NaN targets.
-    """
-    # squared error
-    se = (input - target) ** 2
-    # default mask: where target is NaN
+def msenanloss(input, target, mask: Optional[torch.Tensor] = None):
+    """MSE ignoring NaN targets, with NaN-safe gradients."""
     if mask is None:
         mask = torch.isnan(target)
-    return torch_nanmean(se, mask)
+    target = torch.where(mask, input.detach(), target)
+    return torch_nanmean((input - target) ** 2, mask)
 
 
 def mics_z_norm(train_y: np.ndarray,
@@ -139,46 +160,18 @@ def nanpearsonr(x, y):
             corrs.append(pearsonr(xi[mask], yi[mask])[0])
     return np.array(corrs)
 
-
-def nancod_znormed(x, y):
-    """
-    Compute Coefficient of Determination (R²) between x and y, ignoring NaNs,
-    *after* z-normalizing x (so you get variance-explained on a standardized scale).
-    Returns a float or array of floats.
-    """
-    x = np.asarray(x)
-    y = np.asarray(y)
-
-    # 1-D case
-    if x.ndim == 1:
-        mask = ~np.isnan(x) & ~np.isnan(y)
-        if mask.sum() < 2:
-            return np.nan
-        x_clean = x[mask]
-        y_clean = y[mask]
-        # z-normalize x
-        xz = (x_clean - x_clean.mean()) / x_clean.std()
-        yz = (y_clean - y_clean.mean()) / y_clean.std()
-        ss_res = np.sum((xz - yz) ** 2)
-        ss_tot = np.sum((xz - xz.mean()) ** 2)
-        return 1.0 - ss_res / ss_tot
-
-    # multi-output: per column
-    cods = []
-    for i in range(x.shape[1]):
-        xi = x[:, i]
-        yi = y[:, i]
-        mask = ~np.isnan(xi) & ~np.isnan(yi)
-        if mask.sum() < 2:
-            cods.append(np.nan)
-        else:
-            xi_c = xi[mask]; yi_c = yi[mask]
-            xz = (xi_c - xi_c.mean()) / xi_c.std()
-            yz = (yi_c - yi_c.mean()) / yi_c.std()
-            ss_res = ((xz - yz) ** 2).sum()
-            ss_tot = ((xz - xz.mean()) ** 2).sum()
-            cods.append(1.0 - ss_res / ss_tot)
-    return np.array(cods)
+def nancod_znormed(real, pred):
+    """R² per target, ignoring NaNs. No re-standardizing of predictions."""
+    real, pred = np.asarray(real), np.asarray(pred)
+    if real.ndim == 1:
+        real, pred = real[:, None], pred[:, None]
+    out = []
+    for t, p in zip(real.T, pred.T):
+        ok = ~np.isnan(t) & ~np.isnan(p)
+        t, p = t[ok], p[ok]
+        out.append(1 - np.sum((t - p)**2) / np.sum((t - t.mean())**2)
+                   if ok.sum() > 1 else np.nan)
+    return np.array(out)
 
 def print_result(corr, cod, mae, loss, epoch):
     msg = (
@@ -231,7 +224,7 @@ def mics_infer_metric(dataloader, net, criterion, device,
     '''
     # initialize variable for record
     record_loss = 0.0
-    
+    net.eval()
     # prepare placeholder shapes
     sample0, target0 = next(iter(dataloader))
     out_dim = net(sample0.to(device)).shape[-1]
@@ -246,7 +239,6 @@ def mics_infer_metric(dataloader, net, criterion, device,
         record_pred = np.zeros((0, output_size))  # prediction value
 
     # disable grads
-    net.eval()
     with torch.no_grad():
         for x, y in dataloader:
             x, y = x.to(device), y.to(device)
@@ -386,6 +378,7 @@ def train(
     dset,
     features,
     phenotypes,
+    tr, val, test,
     runs: int = 1,
     epochs: int = 128,
     seed: int = 4,
@@ -403,7 +396,7 @@ def train(
     "lr":              1e-3,     # start with 0.001
     "momentum":        0.9,      # classic momentum for SGD
     "weight_decay":    1e-4,     # L2 regularization to combat overfitting
-    "dropout":         0.5,      # fairly strong dropout since small data
+    "dropout":         0.3,      # fairly strong dropout since small data
     "scheduler_decrease": 40,    # drop LR at epoch 40 and 80 (with epochs=128)
     "gamma":           0.1       # LR → 1e-4 and then 1e-5
     }
@@ -421,53 +414,37 @@ def train(
 
     # === data split & z-norm y ===
     N = len(dset)
-    idx_train, idx_test = train_test_split(
-        np.arange(N), test_size=0.2, random_state=seed
-    )
     X = dset[features].values
     Y = dset[phenotypes].values
 
-    x_tr_raw, y_tr_raw = X[idx_train], Y[idx_train]
-    x_te_raw, y_te_raw = X[idx_test],  Y[idx_test]
-    idx_tr, idx_val = train_test_split(
-        np.arange(len(x_tr_raw)), test_size=0.2, random_state=seed
-    )
-    x_tr, y_tr = x_tr_raw[idx_tr], y_tr_raw[idx_tr]
-    x_val, y_val = x_tr_raw[idx_val], y_tr_raw[idx_val]
+    x_tr, y_tr = X[tr], Y[tr]
+    x_val, y_val = X[val], Y[val]
+    x_te, y_te_raw = X[test], Y[test]
 
-    # Track participant indices for each split
-    original_train_idx = idx_train  # Original dataset indices for training split
-    original_test_idx = idx_test    # Original dataset indices for test split
-    # For validation: need to map back to original dataset indices
-    original_val_idx = idx_train[idx_val]  # Original dataset indices for validation split
-    original_train_final_idx = idx_train[idx_tr]  # Original dataset indices for final training split
+    original_train_idx = np.concatenate([tr, val])
+    original_train_final_idx, original_val_idx, original_test_idx = tr, val, test
 
+    # y: training statistics only
+    t_mu = np.nanmean(y_tr, axis=0)
     y_tr, y_val, y_te, t_sigma = mics_z_norm(y_tr, y_val, y_te_raw)
 
-    # === DataLoaders ===
-    print("→ about to create DataLoaders")
-    trainloader = DataLoader(
-        abcd_dataset(x_tr, y_tr),
-        batch_size=args["batch_size"],
-        shuffle=False,
-        num_workers=args["num_workers"],
-        pin_memory=pin_memory
-    )
-    print("→ DataLoaders created successfully!")
-    validLoader = DataLoader(
-        abcd_dataset(x_val, y_val),
-        batch_size=args["batch_size"],
-        shuffle=False,
-        num_workers=args["num_workers"],
-        pin_memory=pin_memory
-    )
-    testLoader = DataLoader(
-        abcd_dataset(x_te_raw, y_te),
-        batch_size=args["batch_size"],
-        shuffle=False,
-        num_workers=args["num_workers"],
-        pin_memory=pin_memory
-    )
+    # X: training statistics only
+    x_scaler = StandardScaler().fit(x_tr)
+    x_tr, x_val, x_te = (x_scaler.transform(a) for a in (x_tr, x_val, x_te))
+    assert all(np.isfinite(a).all() for a in (x_tr, x_val, x_te)), "NaN/inf in X"
+
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    np.savez(Path(out_dir) / "scalers.npz", x_mean=x_scaler.mean_,
+             x_scale=x_scaler.scale_, y_mean=t_mu, y_scale=t_sigma)
+
+    loader_args = dict(batch_size=args["batch_size"],
+                       num_workers=args["num_workers"], pin_memory=pin_memory)
+    # BatchNorm crashes on a training batch of 1
+    trainloader = DataLoader(abcd_dataset(x_tr, y_tr), shuffle=True,
+                             drop_last=len(x_tr) % args["batch_size"] == 1,
+                             **loader_args)
+    validLoader = DataLoader(abcd_dataset(x_val, y_val), shuffle=False, **loader_args)
+    testLoader = DataLoader(abcd_dataset(x_te, y_te), shuffle=False, **loader_args)
 
     # prepare logging arrays…
     n_phe = y_tr.shape[1]
@@ -479,7 +456,7 @@ def train(
     val_cod_record = np.zeros((runs, epochs, n_phe))
     tra_mae_record = np.zeros((runs, epochs, n_phe))
     val_mae_record = np.zeros((runs, epochs, n_phe))
-    tes_res_record = np.zeros((runs, epochs, len(x_te_raw), n_phe))
+    tes_res_record = np.zeros((runs, epochs, len(x_te), n_phe))
     val_res_record = np.zeros((runs, epochs, len(x_val),    n_phe))
 
     Path(out_dir).mkdir(parents=True, exist_ok=True)
@@ -572,12 +549,12 @@ def train(
 
         # load best and explain
         net.load_state_dict(torch.load(model_dir/f'best_run{run}.pt'))
-        explain_all_targets(
-            net, validLoader, device,
-            feature_names=features,
-            out_dir=out_dir,
-            run=run, steps=50, max_batches=50
-        )
+        #explain_all_targets(
+        #    net, validLoader, device,
+        #    feature_names=features,
+        #    out_dir=out_dir,
+        #    run=run, steps=50, max_batches=50
+        #)
         best_run_loss = min(best_run_loss, best_val_loss)
 
     # final logging
@@ -620,3 +597,31 @@ def train(
     )
 
     return best_run_loss
+
+def run_cv(dset, features, phenotypes, out_dir="./cv_output", seed=4):
+    global ARGS_OVERRIDE
+    assert dset["family_id"].notna().all(), "missing family IDs"
+    grid = list(product([[64, 32, 16], [128, 64, 32]], [64, 32],
+                        [1e-3, 5e-4], [0.3, 0.5]))
+    oof = np.full((len(dset), len(phenotypes)), np.nan)  # original units
+
+    for fold, tr, val, test in grouped_train_val_test_split(dset["family_id"], seed=seed):
+        results = []
+        for c, (nodes, bs, lr, drop) in enumerate(grid):
+            ARGS_OVERRIDE = {"batch_size": bs, "lr": lr, "dropout": drop, "num_workers": 0}
+            path = Path(out_dir) / f"fold{fold}" / f"config{c:02d}"
+            loss = train(dset, features, phenotypes, tr, val, test,
+                         seed=seed, n_nodes=nodes, out_dir=str(path),
+                         )
+            results.append((loss, c, path))
+
+        _, c, path = min(results)
+        logs = path / "logs"
+        v = np.load(logs / "dnn_val_los_record.npy")[0]
+        ep = np.nanargmin(np.where(v == 0, np.nan, v))
+        pred = np.load(logs / "dnn_tes_res_record.npy")[0, ep]
+        s = np.load(path / "scalers.npz")
+        oof[test] = pred.reshape(len(test), -1) * s["y_scale"] + s["y_mean"]
+        print(f"fold {fold}: best config {c + 1}, epoch {ep + 1}")
+        np.save(Path(out_dir) / "oof_predictions.npy", oof)
+    return oof
